@@ -9,7 +9,7 @@ import { mock } from 'vitest-mock-extended';
 
 import type { WorkflowFinderService } from '@/workflows/workflow-finder.service';
 
-import { WorkflowReviewDecisionEligibilityService } from '../workflow-review-decision-eligibility.service';
+import { WorkflowReviewEligibilityService } from '../workflow-review-eligibility.service';
 
 const requestId = 'req-1';
 const projectId = 'proj-1';
@@ -17,18 +17,28 @@ const workflowId = 'wf-1';
 
 const memberUser = (id = 'user-1') => mock<User>({ id, role: { slug: 'global:member' } });
 
-describe('WorkflowReviewDecisionEligibilityService', () => {
+describe('WorkflowReviewEligibilityService', () => {
 	const workflowFinderService = mock<WorkflowFinderService>();
 	const authorRepository = mock<WorkflowReviewRequestAuthorRepository>();
 	const projectRelationRepository = mock<ProjectRelationRepository>();
 
-	const service = new WorkflowReviewDecisionEligibilityService(
+	const service = new WorkflowReviewEligibilityService(
 		workflowFinderService,
 		authorRepository,
 		projectRelationRepository,
 	);
 
 	const request = () => mock<WorkflowReviewRequest>({ id: requestId, projectId });
+
+	/** The read gate's verdict: a readable review pinned to `workflowId`. */
+	const readable = (
+		overrides: Partial<Parameters<typeof service.resolveViewerEligibility>[1]> = {},
+	) => ({
+		request: request(),
+		pinnedWorkflowId: workflowId,
+		canReadPinnedWorkflow: true,
+		...overrides,
+	});
 
 	beforeEach(() => {
 		vi.resetAllMocks();
@@ -39,13 +49,9 @@ describe('WorkflowReviewDecisionEligibilityService', () => {
 
 	describe('resolveViewerEligibility', () => {
 		it('lets a non-author with publish access decide', async () => {
-			const eligibility = await service.resolveViewerEligibility(
-				memberUser(),
-				request(),
-				workflowId,
-			);
+			const eligibility = await service.resolveViewerEligibility(memberUser(), readable());
 
-			expect(eligibility).toEqual({ canDecide: true, reason: null });
+			expect(eligibility).toEqual({ canDecide: true, reason: null, canComment: true });
 			expect(workflowFinderService.findWorkflowForUser).toHaveBeenCalledWith(
 				workflowId,
 				expect.anything(),
@@ -56,13 +62,9 @@ describe('WorkflowReviewDecisionEligibilityService', () => {
 		it('reports an author without an admin override as ineligible', async () => {
 			authorRepository.isAuthor.mockResolvedValue(true);
 
-			const eligibility = await service.resolveViewerEligibility(
-				memberUser(),
-				request(),
-				workflowId,
-			);
+			const eligibility = await service.resolveViewerEligibility(memberUser(), readable());
 
-			expect(eligibility).toEqual({ canDecide: false, reason: 'author' });
+			expect(eligibility).toEqual({ canDecide: false, reason: 'author', canComment: true });
 		});
 
 		it.each([['global:admin'], ['global:owner']])(
@@ -71,9 +73,9 @@ describe('WorkflowReviewDecisionEligibilityService', () => {
 				authorRepository.isAuthor.mockResolvedValue(true);
 				const admin = mock<User>({ id: 'user-1', role: { slug } });
 
-				const eligibility = await service.resolveViewerEligibility(admin, request(), workflowId);
+				const eligibility = await service.resolveViewerEligibility(admin, readable());
 
-				expect(eligibility).toEqual({ canDecide: true, reason: null });
+				expect(eligibility).toEqual({ canDecide: true, reason: null, canComment: true });
 				expect(projectRelationRepository.getAccessibleProjectsByRoles).not.toHaveBeenCalled();
 			},
 		);
@@ -82,30 +84,22 @@ describe('WorkflowReviewDecisionEligibilityService', () => {
 			authorRepository.isAuthor.mockResolvedValue(true);
 			projectRelationRepository.getAccessibleProjectsByRoles.mockResolvedValue([projectId]);
 
-			const eligibility = await service.resolveViewerEligibility(
-				memberUser(),
-				request(),
-				workflowId,
-			);
+			const eligibility = await service.resolveViewerEligibility(memberUser(), readable());
 
-			expect(eligibility).toEqual({ canDecide: true, reason: null });
+			expect(eligibility).toEqual({ canDecide: true, reason: null, canComment: true });
 		});
 
 		it('reports an author who is only a project admin elsewhere as ineligible', async () => {
 			authorRepository.isAuthor.mockResolvedValue(true);
 			projectRelationRepository.getAccessibleProjectsByRoles.mockResolvedValue(['other-proj']);
 
-			const eligibility = await service.resolveViewerEligibility(
-				memberUser(),
-				request(),
-				workflowId,
-			);
+			const eligibility = await service.resolveViewerEligibility(memberUser(), readable());
 
-			expect(eligibility).toEqual({ canDecide: false, reason: 'author' });
+			expect(eligibility).toEqual({ canDecide: false, reason: 'author', canComment: true });
 		});
 
 		it('skips the roles query entirely for a non-author', async () => {
-			await service.resolveViewerEligibility(memberUser(), request(), workflowId);
+			await service.resolveViewerEligibility(memberUser(), readable());
 
 			expect(projectRelationRepository.getAccessibleProjectsByRoles).not.toHaveBeenCalled();
 		});
@@ -116,14 +110,15 @@ describe('WorkflowReviewDecisionEligibilityService', () => {
 			workflowFinderService.findWorkflowForUser.mockResolvedValue(null);
 			authorRepository.isAuthor.mockResolvedValue(true);
 
-			const eligibility = await service.resolveViewerEligibility(
-				memberUser(),
-				request(),
-				workflowId,
-			);
+			const eligibility = await service.resolveViewerEligibility(memberUser(), readable());
 
-			expect(eligibility).toEqual({ canDecide: false, reason: 'missing_publish_permission' });
-			expect(authorRepository.isAuthor).not.toHaveBeenCalled();
+			// Authorship still resolves — it feeds `canComment`, which survives the missing
+			// publish right as long as the author can read the pinned workflow.
+			expect(eligibility).toEqual({
+				canDecide: false,
+				reason: 'missing_publish_permission',
+				canComment: true,
+			});
 		});
 
 		// The capability answers "who", not "when": a closed request still reports the
@@ -134,17 +129,56 @@ describe('WorkflowReviewDecisionEligibilityService', () => {
 		])('still reports viewer eligibility for %s', async (_label, overrides) => {
 			const eligibility = await service.resolveViewerEligibility(
 				memberUser(),
-				mock<WorkflowReviewRequest>({ id: requestId, projectId, ...overrides }),
-				workflowId,
+				readable({
+					request: mock<WorkflowReviewRequest>({ id: requestId, projectId, ...overrides }),
+				}),
 			);
 
-			expect(eligibility).toEqual({ canDecide: true, reason: null });
+			expect(eligibility).toEqual({ canDecide: true, reason: null, canComment: true });
+		});
+
+		// The two deny arms of `canComment`. Both are also enforced end to end in
+		// workflow-review-activity.integration.test.ts, but the branch itself is pure, so
+		// it is pinned here where it lives.
+		it('refuses commenting to a non-author who cannot publish on the pinned workflow', async () => {
+			workflowFinderService.findWorkflowForUser.mockResolvedValue(null);
+
+			const eligibility = await service.resolveViewerEligibility(memberUser(), readable());
+
+			expect(eligibility).toEqual({
+				canDecide: false,
+				reason: 'missing_publish_permission',
+				canComment: false,
+			});
+		});
+
+		it('refuses commenting to an author who can no longer read the pinned workflow', async () => {
+			workflowFinderService.findWorkflowForUser.mockResolvedValue(null);
+			authorRepository.isAuthor.mockResolvedValue(true);
+
+			const eligibility = await service.resolveViewerEligibility(
+				memberUser(),
+				readable({ canReadPinnedWorkflow: false }),
+			);
+
+			expect(eligibility).toEqual({
+				canDecide: false,
+				reason: 'missing_publish_permission',
+				canComment: false,
+			});
 		});
 
 		it('reports a review with no linked workflow as ineligible without any lookup', async () => {
-			const eligibility = await service.resolveViewerEligibility(memberUser(), request(), null);
+			const eligibility = await service.resolveViewerEligibility(
+				memberUser(),
+				readable({ pinnedWorkflowId: null, canReadPinnedWorkflow: false }),
+			);
 
-			expect(eligibility).toEqual({ canDecide: false, reason: 'missing_publish_permission' });
+			expect(eligibility).toEqual({
+				canDecide: false,
+				reason: 'missing_publish_permission',
+				canComment: false,
+			});
 			expect(workflowFinderService.findWorkflowForUser).not.toHaveBeenCalled();
 		});
 	});
